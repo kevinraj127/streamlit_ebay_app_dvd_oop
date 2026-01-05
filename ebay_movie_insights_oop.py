@@ -393,7 +393,7 @@ st.markdown(
 st.sidebar.header("⚙️ Parameters")
 listings_count = st.sidebar.number_input("📊 Listings to Fetch", value=400, min_value=100, max_value=2000, step=50)
 
-min_price = st.sidebar.number_input("💰 Min Listing Price ($)", value=5.0, min_value=0.0, step=1.0)
+min_price = st.sidebar.number_input("💰 Min Listing Price ($)", value=15.0, min_value=0.0, step=1.0)
 max_price = st.sidebar.number_input("💰 Max Listing Price ($)", value=150.0, min_value=1.0, step=1.0)
 
 sort_order_key = st.sidebar.selectbox("🔄 Sort Order", list(SORT_OPTIONS.keys()), index=3)
