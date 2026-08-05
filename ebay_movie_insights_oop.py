@@ -28,6 +28,18 @@ SORT_OPTIONS = {
     "Ending Soonest": "endTime",
 }
 
+# eBay condition IDs used in the Movies & TV / media categories.
+# Filtering happens server-side via conditionIds so unwanted listings never
+# count against the fetch limit.
+CONDITION_OPTIONS = {
+    "Brand New": "1000",
+    "Like New": "2750",
+    "Very Good": "4000",
+    "Good": "5000",
+    "Acceptable": "6000",
+    "Used / Pre-Owned": "3000",
+}
+
 # Hidden Gem title signals: OOP / Out of Print / Rare
 HIDDEN_GEM_PATTERN = re.compile(r"\b(oop|out\s+of\s+print|rare)\b", re.IGNORECASE)
 
@@ -121,13 +133,18 @@ def oop_price_tier(median_price: float) -> str:
 # =========================
 # API CALLS
 # =========================
-def browse_search(token: str, min_price: float, max_price: float, limit: int, offset: int, sort_order: str, keyword: str = ""):
+def browse_search(token: str, min_price: float, max_price: float, limit: int, offset: int, sort_order: str, keyword: str = "", condition_ids=None):
     filter_parts = [
         f"price:[{min_price:.2f}..{max_price:.2f}]",
         "priceCurrency:USD",
         "buyingOptions:{FIXED_PRICE}",
         "itemLocationCountry:US"
     ]
+
+    # Only add the condition filter when it would actually narrow anything —
+    # an empty or full selection means "no restriction".
+    if condition_ids:
+        filter_parts.append("conditionIds:{" + "|".join(condition_ids) + "}")
 
     params = {
         "category_ids": DVD_CATEGORY_ID,
@@ -171,6 +188,7 @@ def fetch_dvd_listings(
     enrich: bool = False,
     enrich_target: int = 100,
     oop_only: bool = True,
+    condition_ids: tuple = (),
 ):
     """
     Fetch DVD/Blu-ray fixed-price listings and optionally enrich a sample with detail calls.
@@ -201,7 +219,16 @@ def fetch_dvd_listings(
             break
 
         try:
-            r = browse_search(token, min_price, max_price, remaining, p * MAX_PER_CALL, sort_order, keyword=keyword)
+            r = browse_search(
+                token,
+                min_price,
+                max_price,
+                remaining,
+                p * MAX_PER_CALL,
+                sort_order,
+                keyword=keyword,
+                condition_ids=list(condition_ids),
+            )
             if r.status_code != 200:
                 st.error(f"Browse API error on page {p+1}: {r.status_code} - {r.text}")
                 break
@@ -451,6 +478,24 @@ search_mode = st.sidebar.radio(
 )
 
 st.sidebar.markdown("---")
+st.sidebar.subheader("📀 Condition")
+selected_conditions = st.sidebar.multiselect(
+    "Include conditions",
+    options=list(CONDITION_OPTIONS.keys()),
+    default=list(CONDITION_OPTIONS.keys()),
+    help="Filtered server-side by eBay, so excluded conditions don't eat into your fetch limit. Leave all selected for no filter.",
+)
+
+# Full selection == no restriction, so skip the filter entirely in that case
+if selected_conditions and len(selected_conditions) < len(CONDITION_OPTIONS):
+    condition_ids = tuple(CONDITION_OPTIONS[c] for c in selected_conditions)
+else:
+    condition_ids = ()
+
+if not selected_conditions:
+    st.sidebar.warning("No conditions selected — showing all.")
+
+st.sidebar.markdown("---")
 st.sidebar.subheader("💎 Hidden Gem Thresholds")
 min_median_price = st.sidebar.number_input("Minimum Median Price", value=25.0, min_value=5.0, step=1.0)
 min_listings = st.sidebar.slider("Min keyword listings per title (signal strength)", 1, 10, 2)
@@ -485,6 +530,7 @@ if st.sidebar.button("🚀 Find Hidden Gems", type="primary"):
             enrich=bool(enrich),
             enrich_target=int(detail_calls) if enrich else 0,
             oop_only=(search_mode == "OOP keywords only (targeted)"),
+            condition_ids=condition_ids,
         )
 
     if df.empty:
@@ -500,6 +546,9 @@ if st.sidebar.button("🚀 Find Hidden Gems", type="primary"):
             st.write(f"**Rows fetched:** {len(df)}")
             st.write(f"**Rows with a usable Listing_Date:** {dated} of {len(df)}")
             st.write("**Columns in DataFrame:**", list(df.columns))
+            if "Condition" in df.columns:
+                st.write("**Conditions returned:**")
+                st.write(df["Condition"].value_counts().to_dict())
             if dated == 0:
                 st.warning(
                     "eBay's item_summary/search did not return itemCreationDate for any row. "
