@@ -5,6 +5,7 @@ import math
 import random
 import json
 import re
+from datetime import datetime, timezone
 from urllib.parse import urlencode
 
 # =========================
@@ -225,6 +226,7 @@ def fetch_dvd_listings(
                         "Item_ID": it.get("itemId", ""),
                         "Condition": it.get("condition", ""),
                         "Seller": it.get("seller", {}).get("username", ""),
+                        "Listing_Date": it.get("itemCreationDate", ""),
                     }
                 )
 
@@ -381,6 +383,24 @@ def group_hidden_gem_titles(
     return grouped
 
 # =========================
+# DERIVED FIELDS
+# =========================
+def add_days_since_listed(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Parse Listing_Date (ISO string from itemCreationDate) into a real datetime
+    and compute Days_Since_Listed relative to now. Computed outside the cached
+    fetch function so the value stays accurate even when cached data is reused.
+    """
+    if df.empty or "Listing_Date" not in df.columns:
+        return df
+
+    df = df.copy()
+    parsed = pd.to_datetime(df["Listing_Date"], errors="coerce", utc=True)
+    now = pd.Timestamp(datetime.now(timezone.utc))
+    df["Days_Since_Listed"] = (now - parsed).dt.days
+    return df
+
+# =========================
 # UI
 # =========================
 st.set_page_config(page_title="DVD Hidden Gem Watchlist", page_icon="💿", layout="wide")
@@ -444,6 +464,8 @@ if st.sidebar.button("🚀 Find Hidden Gems", type="primary"):
         st.error("No data returned. Try different parameters.")
         st.stop()
 
+    df = add_days_since_listed(df)
+
     tab1, tab2, tab3 = st.tabs(["💎 Hidden Gem Watchlist", "📋 Raw Listings", "📥 Downloads"])
 
     with tab1:
@@ -488,6 +510,8 @@ if st.sidebar.button("🚀 Find Hidden Gems", type="primary"):
             "Price",
             "Condition",
             "Seller",
+            "Listing_Date",
+            "Days_Since_Listed",
             "Item_URL",
         ]
         if enrich:
@@ -495,20 +519,25 @@ if st.sidebar.button("🚀 Find Hidden Gems", type="primary"):
                 if extra in df.columns:
                     show_cols.append(extra)
 
+        raw_display = df.sort_values("Days_Since_Listed", ascending=True, na_position="last")
+
         st.dataframe(
-            df[show_cols],
+            raw_display[show_cols],
             column_config={
                 "Item_URL": st.column_config.LinkColumn("Link", display_text="View Listing"),
                 "Price": st.column_config.NumberColumn("Price", format="$%.2f"),
+                "Listing_Date": st.column_config.DatetimeColumn("Listed On", format="YYYY-MM-DD"),
+                "Days_Since_Listed": st.column_config.NumberColumn("Days Listed", format="%d days"),
             },
             use_container_width=True,
         )
 
     with tab3:
         st.subheader("📥 Downloads")
+        download_df = df.sort_values("Days_Since_Listed", ascending=True, na_position="last")
         st.download_button(
             "Download full dataset CSV",
-            df.to_csv(index=False),
+            download_df.to_csv(index=False),
             file_name="dvd_listings_full.csv",
             mime="text/csv",
         )
