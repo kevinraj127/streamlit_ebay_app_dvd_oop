@@ -128,7 +128,7 @@ def browse_search(token: str, min_price: float, max_price: float, limit: int, of
         "buyingOptions:{FIXED_PRICE}",
         "itemLocationCountry:US"
     ]
-    
+
     params = {
         "category_ids": DVD_CATEGORY_ID,
         "filter": ",".join(filter_parts),
@@ -136,13 +136,14 @@ def browse_search(token: str, min_price: float, max_price: float, limit: int, of
         "limit": min(MAX_PER_CALL, limit),
         "offset": offset,
         "sort": sort_order,
-        "fieldgroups": "EXTENDED,PRODUCT",
+        # PRODUCT is not a valid fieldgroup for item_summary/search — EXTENDED only
+        "fieldgroups": "EXTENDED",
     }
-    
+
     # Add keyword search if provided
     if keyword:
         params["q"] = keyword
-    
+
     url = "https://api.ebay.com/buy/browse/v1/item_summary/search?" + urlencode(params)
     headers = {"Authorization": f"Bearer {token}"}
     return requests.get(url, headers=headers, timeout=45)
@@ -176,7 +177,8 @@ def fetch_dvd_listings(
     Core outputs:
       - Title_Mentions_Hidden_Gem
       - Norm_Title (for grouping)
-    
+      - Listing_Date (raw ISO string from itemCreationDate)
+
     If oop_only=True, only fetches listings with OOP/rare keywords in the eBay search.
     If oop_only=False, fetches all DVDs and flags OOP mentions client-side.
     """
@@ -185,7 +187,7 @@ def fetch_dvd_listings(
         return pd.DataFrame()
 
     sort_order = SORT_OPTIONS[sort_order_key]
-    
+
     # Determine search keyword
     keyword = "(OOP,rare,\"out of print\")" if oop_only else ""
 
@@ -231,7 +233,7 @@ def fetch_dvd_listings(
                 )
 
             prog.progress((p + 1) / pages, text=f"Fetched page {p+1}/{pages} — {len(all_rows)} items")
-        
+
         except Exception as e:
             st.error(f"Error fetching page {p+1}: {str(e)}")
             break
@@ -298,11 +300,16 @@ def fetch_dvd_listings(
             return out, raw
 
         enrich_map = {}
+        detail_dates = {}
         for i, iid in enumerate(sample_ids, 1):
             detail = fetch_item_details(token, iid)
             if detail:
                 mapped, raw = extract_detail_fields(detail)
                 enrich_map[iid] = (mapped, raw)
+                # itemCreationDate is reliably present on the detail endpoint,
+                # unlike item_summary/search — backfill it when we have it.
+                if detail.get("itemCreationDate"):
+                    detail_dates[iid] = detail["itemCreationDate"]
             eprog.progress(i / sample_n, text=f"Fetched {i}/{sample_n} detail records")
         eprog.empty()
 
@@ -316,6 +323,11 @@ def fetch_dvd_listings(
             for k, v in mapped.items():
                 df.loc[mask, k] = v
             df.loc[mask, "Raw_Aspects_JSON"] = json.dumps(raw, ensure_ascii=False)
+
+        # Backfill any blank Listing_Date values from the detail calls
+        for iid, created in detail_dates.items():
+            mask = (df["Item_ID"] == iid) & (df["Listing_Date"].astype(str).str.strip() == "")
+            df.loc[mask, "Listing_Date"] = created
 
     return df
 
@@ -339,17 +351,23 @@ def group_hidden_gem_titles(
     if gem_df.empty:
         return pd.DataFrame()
 
+    agg_kwargs = dict(
+        Listings=("Price", "count"),
+        Median_Price=("Price", "median"),
+        Mean_Price=("Price", "mean"),
+        Min_Price=("Price", "min"),
+        Max_Price=("Price", "max"),
+        Example_Title=("Title", "first"),
+        Example_URL=("Item_URL", "first"),
+    )
+
+    # Carry recency into the watchlist too, when the dates parsed
+    if "Days_Since_Listed" in gem_df.columns:
+        agg_kwargs["Newest_Days_Listed"] = ("Days_Since_Listed", "min")
+
     grouped = (
         gem_df.groupby("Norm_Title")
-        .agg(
-            Listings=("Price", "count"),
-            Median_Price=("Price", "median"),
-            Mean_Price=("Price", "mean"),
-            Min_Price=("Price", "min"),
-            Max_Price=("Price", "max"),
-            Example_Title=("Title", "first"),
-            Example_URL=("Item_URL", "first"),
-        )
+        .agg(**agg_kwargs)
         .round(2)
         .reset_index()
     )
@@ -390,6 +408,10 @@ def add_days_since_listed(df: pd.DataFrame) -> pd.DataFrame:
     Parse Listing_Date (ISO string from itemCreationDate) into a real datetime
     and compute Days_Since_Listed relative to now. Computed outside the cached
     fetch function so the value stays accurate even when cached data is reused.
+
+    Listing_Date is replaced with the parsed datetime so DatetimeColumn can
+    format it; Days_Since_Listed uses nullable Int64 so missing dates don't
+    promote the whole column to float.
     """
     if df.empty or "Listing_Date" not in df.columns:
         return df
@@ -397,7 +419,8 @@ def add_days_since_listed(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     parsed = pd.to_datetime(df["Listing_Date"], errors="coerce", utc=True)
     now = pd.Timestamp(datetime.now(timezone.utc))
-    df["Days_Since_Listed"] = (now - parsed).dt.days
+    df["Listing_Date"] = parsed
+    df["Days_Since_Listed"] = (now - parsed).dt.days.astype("Int64")
     return df
 
 # =========================
@@ -446,6 +469,9 @@ detail_calls = 0
 if enrich:
     detail_calls = st.sidebar.number_input("🔍 Detail Calls (optional)", value=100, min_value=25, max_value=1000, step=25)
 
+st.sidebar.markdown("---")
+show_debug = st.sidebar.checkbox("🛠️ Show data diagnostics", value=True)
+
 browse_calls = math.ceil(int(listings_count) / MAX_PER_CALL)
 st.sidebar.markdown(f"**API usage this run:** {browse_calls} browse + {int(detail_calls)} detail")
 
@@ -467,7 +493,46 @@ if st.sidebar.button("🚀 Find Hidden Gems", type="primary"):
 
     df = add_days_since_listed(df)
 
+    # ---- Diagnostics: tells you immediately whether eBay returned dates at all
+    if show_debug:
+        with st.expander("🛠️ Data diagnostics", expanded=True):
+            dated = int(df["Listing_Date"].notna().sum()) if "Listing_Date" in df.columns else 0
+            st.write(f"**Rows fetched:** {len(df)}")
+            st.write(f"**Rows with a usable Listing_Date:** {dated} of {len(df)}")
+            st.write("**Columns in DataFrame:**", list(df.columns))
+            if dated == 0:
+                st.warning(
+                    "eBay's item_summary/search did not return itemCreationDate for any row. "
+                    "The date columns will render but stay empty. Enable enrichment to backfill "
+                    "dates from the item detail endpoint, or use the 'Newly Listed' sort for recency."
+                )
+
     tab1, tab2, tab3 = st.tabs(["💎 Hidden Gem Watchlist", "📋 Raw Listings", "📥 Downloads"])
+
+    # Date columns first so they can't hide behind a horizontal scroll
+    show_cols = [
+        "Listing_Date",
+        "Days_Since_Listed",
+        "Title",
+        "Price",
+        "Condition",
+        "Seller",
+        "Item_URL",
+    ]
+    if enrich:
+        for extra in ["Studio", "Director", "Release Year", "Genre", "Format"]:
+            if extra in df.columns:
+                show_cols.append(extra)
+
+    # Guard against any column going missing so the tab renders instead of erroring
+    show_cols = [c for c in show_cols if c in df.columns]
+
+    shared_column_config = {
+        "Item_URL": st.column_config.LinkColumn("Link", display_text="View Listing"),
+        "Price": st.column_config.NumberColumn("Price", format="$%.2f"),
+        "Listing_Date": st.column_config.DatetimeColumn("Listed On", format="YYYY-MM-DD"),
+        "Days_Since_Listed": st.column_config.NumberColumn("Days Listed", format="%d days"),
+    }
 
     with tab1:
         st.subheader("💎 Hidden Gem Watchlist (Grouped by normalized title)")
@@ -490,6 +555,7 @@ if st.sidebar.button("🚀 Find Hidden Gems", type="primary"):
                     "Min_Price": st.column_config.NumberColumn("Min", format="$%.2f"),
                     "Max_Price": st.column_config.NumberColumn("Max", format="$%.2f"),
                     "Hidden_Gem_Score": st.column_config.NumberColumn("Hidden Gem Score", format="%.2f"),
+                    "Newest_Days_Listed": st.column_config.NumberColumn("Newest (days)", format="%d days"),
                 },
                 use_container_width=True,
                 hide_index=True,
@@ -503,42 +569,38 @@ if st.sidebar.button("🚀 Find Hidden Gems", type="primary"):
             )
 
     with tab2:
-        st.subheader("📋 Raw Listings (with keyword flag + normalized title)")
-        show_cols = [
-            "Title",
-            #"Title_Mentions_Hidden_Gem",
-            #"Norm_Title",
-            "Price",
-            "Condition",
-            "Seller",
-            "Listing_Date",
-            "Days_Since_Listed",
-            "Item_URL",
-        ]
-        if enrich:
-            for extra in ["Studio", "Director", "Release Year", "Genre", "Format"]:
-                if extra in df.columns:
-                    show_cols.append(extra)
+        st.subheader("📋 Raw Listings (newest first)")
 
         raw_display = df.sort_values("Days_Since_Listed", ascending=True, na_position="last")
 
         st.dataframe(
             raw_display[show_cols],
-            column_config={
-                "Item_URL": st.column_config.LinkColumn("Link", display_text="View Listing"),
-                "Price": st.column_config.NumberColumn("Price", format="$%.2f"),
-                "Listing_Date": st.column_config.DatetimeColumn("Listed On", format="YYYY-MM-DD"),
-                "Days_Since_Listed": st.column_config.NumberColumn("Days Listed", format="%d days"),
-            },
+            column_config=shared_column_config,
             use_container_width=True,
+            hide_index=True,
         )
 
     with tab3:
         st.subheader("📥 Downloads")
+
         download_df = df.sort_values("Days_Since_Listed", ascending=True, na_position="last")
+
+        st.caption("Preview of the full dataset export (newest first):")
+        st.dataframe(
+            download_df[show_cols],
+            column_config=shared_column_config,
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        # Write clean YYYY-MM-DD dates to the CSV rather than full timestamps
+        csv_df = download_df.copy()
+        if "Listing_Date" in csv_df.columns:
+            csv_df["Listing_Date"] = csv_df["Listing_Date"].dt.strftime("%Y-%m-%d")
+
         st.download_button(
             "Download full dataset CSV",
-            download_df.to_csv(index=False),
+            csv_df.to_csv(index=False),
             file_name="dvd_listings_full.csv",
             mime="text/csv",
         )
