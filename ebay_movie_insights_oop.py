@@ -413,8 +413,8 @@ st.markdown(
 st.sidebar.header("⚙️ Parameters")
 listings_count = st.sidebar.number_input("📊 Listings to Fetch", value=400, min_value=100, max_value=2000, step=50)
 
-min_price = st.sidebar.number_input("💰 Min Listing Price ($)", value=15.0, min_value=0.0, step=1.0)
-max_price = st.sidebar.number_input("💰 Max Listing Price ($)", value=150.0, min_value=1.0, step=1.0)
+min_price = st.sidebar.number_input("💰 Min Listing Price ($)", value=25.0, min_value=0.0, step=1.0)
+max_price = st.sidebar.number_input("💰 Max Listing Price ($)", value=75.0, min_value=1.0, step=1.0)
 
 sort_order_key = st.sidebar.selectbox("🔄 Sort Order", list(SORT_OPTIONS.keys()), index=3)
 
@@ -423,13 +423,13 @@ st.sidebar.subheader("🔍 Search Mode")
 search_mode = st.sidebar.radio(
     "Listing fetch strategy",
     ["All DVDs (broad scan)", "OOP keywords only (targeted)"],
-    index=1,
+    index=0,
     help="'All DVDs' fetches everything in price range, then flags OOP titles. 'OOP keywords only' pre-filters to listings mentioning OOP/rare/out of print."
 )
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("💎 Hidden Gem Thresholds")
-min_median_price = st.sidebar.number_input("Minimum Median Price", value=15.0, min_value=5.0, step=1.0)
+min_median_price = st.sidebar.number_input("Minimum Median Price", value=25.0, min_value=5.0, step=1.0)
 min_listings = st.sidebar.slider("Min keyword listings per title (signal strength)", 1, 10, 2)
 
 st.sidebar.markdown("---")
@@ -458,6 +458,7 @@ if st.sidebar.button("🚀 Find Hidden Gems", type="primary"):
             listings_to_fetch=int(listings_count),
             enrich=bool(enrich),
             enrich_target=int(detail_calls) if enrich else 0,
+            oop_only=(search_mode == "OOP keywords only (targeted)"),
         )
 
     if df.empty:
